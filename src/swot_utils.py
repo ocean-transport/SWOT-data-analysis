@@ -68,8 +68,6 @@ def subset(data_in, lat_bounds, lon_bounds=None):
         print(f"No data found in lat bounds")
         return None
     # Perform similar processing for longitude bounds, if provided
-    if lon_bounds[0] == None and lon_bounds[1] == None:
-        lon_bounds = None
     if lon_bounds is not None:
         lon = np.nanmean(data_in['longitude'].load().values, axis=0)
         lon = np.where(np.isnan(lon), 100, lon)  # Replace NaN values
@@ -135,10 +133,14 @@ def xr_subset(data_in, lat_bounds, lon_bounds=None, fast_llc=False):
     subset_data : xarray.Dataset or None
         Subset of the input dataset, or None if no valid subset can be created.
     """
+    # Shift origin to Greenwich to avoid dateline issues
+    if lon_bounds is not None:
+        lon_bounds = np.asarray(lon_bounds)
+        lon_bounds = (lon_bounds % 360 + 180) % 360 - 180
 
     if fast_llc:
         mean_latitude = data_in.latitude.mean(dim="i")
-        mean_longitude = data_in.longitude.mean(dim="j")
+        mean_longitude = (data_in.longitude.mean(dim="j") % 360 + 180) % 360 - 180
         j_bounds = np.where((mean_latitude.values>min(lat_bounds)) & (mean_latitude.values < max(lat_bounds)))[0][[0,-1]]
         i_bounds = np.where((mean_longitude.values>min(lon_bounds)) & (mean_longitude.values < max(lon_bounds)))[0][[0,-1]]
         return data_in.isel(i=slice(int(i_bounds[0]),int(i_bounds[1])),j=slice(int(j_bounds[0]),int(j_bounds[1])))
@@ -146,7 +148,7 @@ def xr_subset(data_in, lat_bounds, lon_bounds=None, fast_llc=False):
     # Create a boolean mask for latitude, selecting values within the given latitude bounds (plus some buffer).
     mask_lat = (data_in.latitude >= min(lat_bounds)-1) & (data_in.latitude <= max(lat_bounds)+1)
 
-    if lon_bounds != None:
+    if lon_bounds is not None:
         # Create a boolean mask for longitude, selecting values within the given longitude bounds.
         mask_lon_flag = True
         # Recast to Greenwich to avoid dateline issues

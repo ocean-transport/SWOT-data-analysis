@@ -17,16 +17,14 @@ warnings.filterwarnings("ignore")
 
 # Import interpolation library
 import sys
-sys.path.append('../../SWOT-data-analysis/src')
+sys.path.append('/home/tm3076/shaferlab/tatsu/NYU_SWOT_project/SWOT-data-analysis/src')
 import interp_utils
-
-import sys
-sys.path.append('/home/tm3076/projects/NYU_SWOT_project/SWOT-data-analysis/src')
 import earthaccess
 import swot_utils
 from importlib import reload
 import os
 import traceback
+
 
 # For sbatch script
 import argparse
@@ -40,7 +38,7 @@ import timeit
 DATA_PROVIDER = 'POCLOUD'
 
 # Function to download and subset VIIRS satellite SST data using NASA Earthdata access
-def download_raw_SST_earthaccess(data_short_name, save_path, sw_lon, sw_lat, ne_lat, ne_lon,
+def download_raw_SST_earthaccess(data_short_name, save_path, sw_lon=None, sw_lat=None, ne_lat=None, ne_lon=None,
                                   start_time='2023-04-01T21:00:00Z', end_time='2023-07-28T20:59:59Z',
                                   only_get_pixel_mask=False, quality_level=1, save=False, fields=None,
                                   clean=False,save_type=".nc"):
@@ -84,75 +82,100 @@ def download_raw_SST_earthaccess(data_short_name, save_path, sw_lon, sw_lat, ne_
     list
         List of search result objects (metadata for matched data granules).
     """
+    # Expand ~ in save_path so os.path.exists / makedirs work correctly
+    save_path = os.path.expanduser(save_path)
+
     if "LEO" in data_short_name:
         save_type = ".zarr"
     elif "MUR" in data_short_name:
         save_type = ".nc"
-    print("data_short_name",data_short_name)
-    results = earthaccess.search_data(
+    print("data_short_name", data_short_name)
+    search_kwargs = dict(
         short_name=data_short_name,
         cloud_hosted=True,
-        bounding_box=(sw_lon,sw_lat,ne_lat,ne_lon),
-        temporal=(start_time,end_time),
-        count=-1)
+        temporal=(start_time, end_time),
+        count=-1,
+    )
+    if all(v is not None for v in (sw_lon, sw_lat, ne_lat, ne_lon)):
+        search_kwargs["bounding_box"] = (sw_lon, sw_lat, ne_lat, ne_lon)
+    results = earthaccess.search_data(**search_kwargs)
+    print(f"Found {len(results)} results!")
+    print(f"START_TIME {start_time} to {end_time}")
 
     if save:
-        for result in results:
-            file = earthaccess.open([result])[0]
-            print(f"Accessing file {file}")
-            if os.path.exists(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}"):
+        # Ensure the output directory exists before we start saving
+        os.makedirs(save_path, exist_ok=True)
+
+        for idx, result in enumerate(results):
+            try:
+                file = earthaccess.open([result])[0]
+            except Exception as e:
+                print(f"  [{idx+1}/{len(results)}] Failed to open remote granule: {e}")
+                traceback.print_exc()
+                continue
+
+            fname = file.full_name.split("/")[-1]
+            out_name = f"{fname[:-3]}{save_type}" if "LEO" in data_short_name else f"{fname}{save_type}"
+            out_path = os.path.join(save_path, out_name)
+
+            print(f"  [{idx+1}/{len(results)}] {fname}")
+
+            # ── skip if already downloaded (unless clean mode) ──
+            if os.path.exists(out_path):
                 if clean:
-                    try: 
-                        ds = xr.open_dataset(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}")
+                    try:
+                        xr.open_dataset(out_path)
+                        print(f"    Already exists and readable – skipping.")
+                        continue
                     except Exception as e:
-                        os.remove(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}")
-                        print(f"Attempting to open file rased Exception {e}, \
-                                \n File {save_path}/{file.full_name.split("/")[-1]}{save_type} is possibly corrupted or incomplete. \
-                                \b Deleting and retrying download...")
-                        pass
+                        print(f"    Existing file is corrupt ({e}), deleting and re-downloading...")
+                        if os.path.isdir(out_path):
+                            import shutil
+                            shutil.rmtree(out_path)
+                        else:
+                            os.remove(out_path)
                 else:
-                    print(f"Some form of {save_path}/{file.full_name.split("/")[-1]}{save_type} already exists! Skipping for now...")
+                    print(f"    Already exists – skipping.")
                     continue
-            print(f"Found {file}, saving to {save_path}/{file.full_name.split("/")[-1]}{save_type}")
-            if not fields:
-                ds = xr.open_dataset(file)
-            else:
-                print(f"Pulling fields {fields}")
-                ds = xr.open_dataset(file)[fields]
-            if not os.path.exists(f"{save_path}/"):
-                os.makedirs(f"{save_path}/",exist_ok=True)
-            else:
-                # Add some stuff to ensure correct time encoding
-                print(f"Attempting to download {ds} with variables {ds.variables}")
-                for var in ds.variables:
-                    if "time" in var or "dt" in var:
-                        ds[var].encoding["dtype"] = "int64"
+
+            # ── read the remote granule ──
+            try:
+                if not fields:
+                    ds = xr.open_dataset(file)
+                else:
+                    print(f"    Pulling fields {fields}")
+                    ds = xr.open_dataset(file)[fields]
+            except Exception as e:
+                print(f"    Failed to read remote dataset: {e}")
+                traceback.print_exc()
+                continue
+
+            # Fix time encoding to avoid overflow
+            for var in ds.variables:
+                if "time" in var or "dt" in var:
+                    ds[var].encoding["dtype"] = "int64"
+
+            # Drop problematic variable if present
+            if "dt_1km_data" in ds:
+                ds = ds.drop_vars(["dt_1km_data"])
+
+            # ── write to disk ──
+            try:
                 if "MUR" in data_short_name:
                     try:
-                        ds.chunk({"lat":1000, "lon":1000}).to_netcdf(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}")
+                        ds.chunk({"time": 1, "lat": 1000, "lon": 1000}).to_netcdf(out_path)
                     except OverflowError:
-                        encoding = {v: {"dtype": "int64"} for v in ds.data_vars if 'time' in v.lower()}
-                        ds.chunk({"lat":1000, "lon":1000}).to_netcdf(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}", encoding=encoding)
-                    except Exception as e:
-                        ds = ds.drop_vars(["dt_1km_data","time"])
-                        ds.chunk({"lat":1000, "lon":1000}).to_netcdf(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}", encoding=encoding)
-                    except Exception as e:
-                        print(f"Download failed with exception {e}")
-                        traceback.print_exc() # Prints the full traceback to stderr
-                        print(ds)
+                        encoding = {v: {"dtype": "int64"} for v in ds.data_vars if "time" in v.lower()}
+                        ds.chunk({"time": 1, "lat": 1000, "lon": 1000}).to_netcdf(out_path, encoding=encoding)
                 elif "LEO" in data_short_name:
-                    try:
-                        ds.chunk({"lat":1000, "lon":1000}).to_zarr(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}")
-                    except OverflowError:
-                        encoding = {v: {"dtype": "int64"} for v in ds.data_vars if 'time' in v.lower()}
-                        ds.chunk({"lat":1000, "lon":1000}).to_zarr(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}", encoding=encoding)
-                    except Exception as e:
-                        ds = ds.drop_vars(["dt_1km_data","time"])
-                        ds.chunk({"lat":1000, "lon":1000}).to_zarr(f"{save_path}/{file.full_name.split("/")[-1]}{save_type}", encoding=encoding)
-                    except Exception as e:
-                        print(f"Download failed with exception {e}")
-                        traceback.print_exc() # Prints the full traceback to stderr
-                        print(ds)
+                    ds.chunk({"time": 1, "lat": -1, "lon": -1}).to_zarr(out_path)
+                else:
+                    ds.to_netcdf(out_path)
+                print(f"    Saved -> {out_path}")
+            except Exception as e:
+                print(f"    Save failed: {e}")
+                traceback.print_exc()
+
     print("Done")
     return results
 

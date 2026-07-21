@@ -4,15 +4,17 @@
 """
 This file contains scripts for downloading SWOT data from the CNES AVISO
 THREDDS Data Server. In addition to the listed Python dependencies, you will
-need to include your own AVISO+ credetials to retrieve SWOT data from AVISO:
+need to include your own AVISO+ credentials to retrieve SWOT data from AVISO:
 https://www.aviso.altimetry.fr/en/my-aviso-plus.html.
 
-
-
 Functions:
-1. list_nc_files_from_thredds_catalog: 
-2. download_nc_file: 
-3. run_download: 
+1. list_nc_files_from_thredds_catalog: list the .nc files available under a
+   THREDDS catalog URL by parsing the catalog XML.
+2. download_nc_file: download a single .nc file from the THREDDS server via an
+   HTTP GET request.
+3. find_swaths: find the passes whose swaths intersect a given lat-lon bounding
+   box using the orbit shapefile.
+4. run_download: download the requested passes/cycles into a local directory.
 
 Author: Jinbo Wang (First version), Tatsu
 Date: First version: 11.15.2024
@@ -35,7 +37,6 @@ import tqdm
 import xarray as xr
 import geopandas as gpd  # For working with geospatial data
 import shapely.geometry as geometry  # For defining bounding boxes and geometry
-from itertools import groupby
 import warnings
 warnings.simplefilter("default")
 import sys
@@ -70,7 +71,8 @@ def download_nc_file(download_url, save_path, ssh_kwargs, variables=[], clean=Fa
         print(f"✔ File already exists under: {local_filename}")
         skip_download = True
         try:
-            xr.open_dataset(local_filename)
+            ds = xr.open_dataset(local_filename)
+            ds.close()
         except Exception as e:
             if not clean:
                 print(f"WARNING {local_filename} is possibley corrupted. Set clean=True to automatically redownload")
@@ -110,9 +112,15 @@ def download_nc_file(download_url, save_path, ssh_kwargs, variables=[], clean=Fa
             if len(swot_variables) == 0:
                 print(f"No variables {variables} found in swot dataset, pulling all variables")
             raw_swath = raw_swath[swot_variables]
-        if subset:
+        if subset and lat_lims is not None:
             print(f"Subsetting swath in lon_bounds={lon_lims}, lat_bounds={lat_lims}, where Nonetype = no subsetting")
-            raw_swath = swot_utils.subset(raw_swath,lon_bounds=lon_lims, lat_bounds=lat_lims)
+            subset_result = swot_utils.subset(raw_swath, lon_bounds=lon_lims, lat_bounds=lat_lims)
+            if subset_result is not None:
+                raw_swath = subset_result
+            else:
+                print(f"WARNING: subsetting returned None, saving full swath instead")
+        raw_swath = raw_swath.load()
+        raw_swath.close()
         os.remove(local_filename)
         raw_swath.to_netcdf(local_filename)
     return local_filename
@@ -159,7 +167,7 @@ def run_download(pass_IDs_list,
                  save_path, 
                  ssh_kwargs,
                  variables=[], 
-                 find_swaths=False, 
+                 do_find_swaths=False, 
                  sw_corner=[-180,-90],
                  ne_corner=[180,90], 
                  orbit_file_path="../../orbit_files",
@@ -172,7 +180,10 @@ def run_download(pass_IDs_list,
     """
     lon_lims, lat_lims = None, None
     if subset:
-        lon_lims, lat_lims = [sw_corner[0],ne_corner[0]], [sw_corner[1],ne_corner[1]]
+        if sw_corner[1] is not None and ne_corner[1] is not None:
+            lat_lims = [sw_corner[1], ne_corner[1]]
+        if sw_corner[0] is not None and ne_corner[0] is not None:
+            lon_lims = [sw_corner[0], ne_corner[0]]
     # Specify the remote and catalog paths.
     # Add some logic in case people speciify the entire remote path..
     if "https://tds-odatis.aviso.altimetry.fr/" in remote_path:
@@ -189,25 +200,26 @@ def run_download(pass_IDs_list,
                         Check that the data product exists at {remote_catalog_path}.",UserWarning)
 
     # Look for swaths if you want to..
-    if find_swaths:
-        # Split the cycles into calval and science
-        cycle_split = [[],[]]
-        for i, (k, g) in enumerate(groupby(sorted(cycles), lambda x: int(x) >= 472)):
-            print("i")
-            print(i)
-            cycle_split[i].append(list(g))
-        print("cycle_split",cycle_split)
+    if do_find_swaths:
+        # Split the cycles into science (<472) and calval (>=472)
+        science_cycles = [c for c in sorted(cycles) if int(c) < 472]
+        calval_cycles = [c for c in sorted(cycles) if int(c) >= 472]
+        print(f"science_cycles: {science_cycles}, calval_cycles: {calval_cycles}")
+        
         # Get Pass IDs for Science cycles
-        if len(cycle_split[0]) > 0:
-            for cycle in cycle_split[0]:
-                pass_IDs_list = find_swaths(sw_corner, ne_corner, path_to_sph_file=f"{orbit_file_path}/sph_science_nadir.zip")
+        pass_IDs_list = []
+        if len(science_cycles) > 0:
+            pass_IDs_list = find_swaths(sw_corner, ne_corner, path_to_sph_file=f"{orbit_file_path}/sph_science_nadir.zip")
         science_cycle_n = len(pass_IDs_list)
-        print(f"Found {len(pass_IDs_list)} passes in {len(cycle_split[0])} cycles for the science phase.")
+        print(f"Found {science_cycle_n} passes for the science phase.")
         # Get Pass IDs for CalVal cycles
-        if len(cycle_split[1]) > 0:
-            for cycle in cycle_split[1]:
-                pass_IDs_list += find_swaths(sw_corner, ne_corner, path_to_sph_file=f"{orbit_file_path}/shp_calval_nadir.zip")
-        print(f"Found {len(pass_IDs_list)-science_cycle_n} passes in {len(cycle_split[1])} cycles for the calval phase")
+        if len(calval_cycles) > 0:
+            calval_ids = find_swaths(sw_corner, ne_corner, path_to_sph_file=f"{orbit_file_path}/shp_calval_nadir.zip")
+            # Only add calval IDs that aren't already in the list
+            for pid in calval_ids:
+                if pid not in pass_IDs_list:
+                    pass_IDs_list.append(pid)
+        print(f"Found {len(pass_IDs_list)-science_cycle_n} additional passes for the calval phase")
 
     print(f"Looking for swaths with PIDS {pass_IDs_list} in cycles {cycles}")
 
@@ -255,21 +267,30 @@ if __name__ == "__main__":
     parser.add_argument("--cycles", nargs='+', type=int, required=True, help="Cycle number to download")
 
     # Specify remote path to access data and local path to save data
-    parser.add_argument("--remote_path", nargs=1, type=string, required=True, help="Path to access remote files. NOTE: this path needs to includ \
+    parser.add_argument("--remote_path", type=str, required=True, help="Path to access remote files. NOTE: this path needs to include \
                                                                                     both the overall version (e.x. 'dataset-l3-swot-karin-nadir-validated'), the  \
                                                                                     processing version (e.x. 'l3_lr_ssh'), and the base product version (e.x. \
                                                                                     'Unsmoothed'). You can look at the data products available by accessing the \
                                                                                     THREDDS catalog at https://tds-odatis.aviso.altimetry.fr/thredds/catalog/ " )
-    parser.add_argument("--save_path", nargs=1, type=string, required=True, help="Path to save downloaded files.")
+    parser.add_argument("--save_path", type=str, required=True, help="Path to save downloaded files.")
 
     # Optional arguments
-    parser.add_argument("--orbit_file_path", type=string, required=False, default="../orbit_data", help="Path to sph orbit files. Defualt is ../orbit_data/ directory")    
-    parser.add_argument("--username", nargs=1, type=string, required=False, default="tdmonkman@uchicago.edu", help="AVISO+ username")
-    parser.add_argument("--password", nargs=1, type=string, required=False, default="2prSvl", help="AVISO+ passowrd")
+    parser.add_argument("--orbit_file_path", type=str, required=False, default="../orbit_data", help="Path to sph orbit files. Default is ../orbit_data/ directory")    
+    parser.add_argument("--username", type=str, required=False, default="tdmonkman@uchicago.edu", help="AVISO+ username")
+    parser.add_argument("--password", type=str, required=False, default="2prSvl", help="AVISO+ password")
     
     args = parser.parse_args()
     
     ssh_kwargs = {"username":args.username,"password":args.password}
-    run_download(args.sw_corner, args.ne_corner, args.cycles, args.remote_path, args.save_path, args.orbit_file_path, ssh_kwargs)
+    cycles = [f"{int(c):03}" for c in args.cycles]
+    run_download(pass_IDs_list=[], 
+                 cycles=cycles, 
+                 remote_path=args.remote_path, 
+                 save_path=args.save_path, 
+                 ssh_kwargs=ssh_kwargs,
+                 do_find_swaths=True,
+                 sw_corner=args.sw_corner, 
+                 ne_corner=args.ne_corner,
+                 orbit_file_path=args.orbit_file_path)
 
 

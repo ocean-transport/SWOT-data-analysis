@@ -28,7 +28,7 @@ import scipy.spatial.transform  # For 3D rotation matrices
 from scipy import stats # For binning the swath on a 2D domain
 from datetime import date, timedelta  # For handling dates
 import os  # For interacting with the operating system
-
+import pandas as pd # Just using this to convert weird datetime values 
 
 # Define pyproj transformer objects for coordinate transformations
 # These objects handle transformations between geodetic coordinates (lat, lon, alt)
@@ -234,6 +234,24 @@ def grid_everything(swath_data, lat0, lon0, n=256, L_x=256e3, L_y=256e3, trim_ed
         - If the input is a DataArray, returns a DataArray for the single variable.
         The output includes associated latitude, longitude, ENU X, and ENU Y coordinates.
     """
+
+    if any(size == 0 for size in swath_data.sizes.values()):
+        print(f"Dataset is empty after initial subsetting! Check that {swath_data} is close to lat {lat0} and lon {lon0}")
+        return
+    # Add timestamp, if present
+    time = np.nan
+    if "time" in swath_data:
+        try:
+            time = pd.to_datetime(swath_data.time.mean().values, unit='s')
+            swath_data = swath_data.drop_vars("time")
+        except:
+            print(f"Found time variable in dataset but cannot parse")
+            print(f"Found {swath_data.time}")
+            swath_data = swath_data.drop_vars("time")
+    if "lat" in swath_data.dims:
+        swath_data = swath_data.rename({"lat":"latitude"})
+    if "lon" in swath_data.dims:
+        swath_data = swath_data.rename({"lon":"longitude"})
     if trim_edges:
         # Trim edges of the field. I needed to add this to account for
         # some poorly gridded AVHRRF data.
@@ -250,6 +268,7 @@ def grid_everything(swath_data, lat0, lon0, n=256, L_x=256e3, L_y=256e3, trim_ed
     else:
         lats = swath_data.latitude.values.flatten()
         lons = (swath_data.longitude.values.flatten() % 360 + 180) % 360 - 180
+        
     # Project latitude and longitude coordinates onto an ENU coordinate system
     x, y, z = ll2xyz(lats, lons, 0, lat0, lon0, 0)
     # Generate regular cartesian points for grid coordinates
@@ -284,6 +303,7 @@ def grid_everything(swath_data, lat0, lon0, n=256, L_x=256e3, L_y=256e3, trim_ed
                 longitude=(["x", "y"], lon_c),
                 x=(["x"], x_c),
                 y=(["y"], y_c),
+                time=time,
             ),
         )
     # Elif the input is a Dataarray, grid the field
@@ -302,6 +322,7 @@ def grid_everything(swath_data, lat0, lon0, n=256, L_x=256e3, L_y=256e3, trim_ed
                 longitude=(["x", "y"], lon_c),
                 x=(["x"], x_c),
                 y=(["y"], y_c),
+                time=time,
             ),
         )
     else:
