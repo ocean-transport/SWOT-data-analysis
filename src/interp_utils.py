@@ -26,6 +26,7 @@ import pyproj  # For geodetic coordinate transformations
 import xarray as xr  # For handling multidimensional datasets
 import scipy.spatial.transform  # For 3D rotation matrices
 from scipy import stats # For binning the swath on a 2D domain
+from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator, RegularGridInterpolator
 from datetime import date, timedelta  # For handling dates
 import os  # For interacting with the operating system
 import pandas as pd # Just using this to convert weird datetime values 
@@ -42,6 +43,252 @@ TRANSFORMER_XYZ2LL = pyproj.Transformer.from_crs(
     {"proj": 'geocent', "ellps": 'WGS84', "datum": 'WGS84'},  # Source CRS: ECEF
     {"proj": 'latlong', "ellps": 'WGS84', "datum": 'WGS84'}   # Target CRS: Geodetic
 )
+
+
+def _longitude_center(longitude):
+    """Return a circular-mean longitude in degrees."""
+    longitude = np.asarray(longitude, dtype=float)
+    longitude = longitude[np.isfinite(longitude)]
+    if longitude.size == 0:
+        raise ValueError("Target longitudes contain no finite values.")
+    longitude_radians = np.deg2rad(longitude)
+    return np.rad2deg(
+        np.arctan2(
+            np.mean(np.sin(longitude_radians)),
+            np.mean(np.cos(longitude_radians)),
+        )
+    )
+
+
+def _wrap_longitude(longitude, center):
+    """Wrap longitude into the interval centered on ``center``."""
+    longitude = np.asarray(longitude, dtype=float)
+    return (longitude - center + 180) % 360 - 180 + center
+
+
+def _format_swot_output(values, swot_latitude, swot_longitude, source_data):
+    """Attach SWOT dimensions and coordinates when the target is an xarray object."""
+    if not isinstance(swot_latitude, xr.DataArray):
+        return values
+    if not isinstance(swot_longitude, xr.DataArray):
+        raise TypeError(
+            "swot_latitude and swot_longitude must both be xarray DataArrays "
+            "or both be array-like."
+        )
+    if swot_latitude.dims != swot_longitude.dims:
+        raise ValueError("SWOT latitude and longitude must have the same dimensions.")
+
+    output = xr.DataArray(
+        values,
+        dims=swot_latitude.dims,
+        coords=swot_latitude.coords,
+        name=getattr(source_data, "name", None),
+        attrs=getattr(source_data, "attrs", {}).copy(),
+    )
+    latitude_name = swot_latitude.name or "latitude"
+    longitude_name = swot_longitude.name or "longitude"
+    return output.assign_coords(
+        {
+            latitude_name: swot_latitude,
+            longitude_name: swot_longitude,
+        }
+    )
+
+
+def interpolate_to_swot(source_data, source_latitude, source_longitude,
+                        swot_latitude, swot_longitude, method="linear",
+                        fill_value=np.nan):
+    """Interpolate an unstructured or curvilinear field to SWOT coordinates.
+
+    Parameters
+    ----------
+    source_data, source_latitude, source_longitude : array-like
+        Source values and their coordinates. All three inputs must have the
+        same shape; two-dimensional curvilinear grids may be passed directly.
+    swot_latitude, swot_longitude : array-like or xarray.DataArray
+        Two-dimensional target SWOT coordinates. If these are DataArrays, the
+        result preserves their dimensions and coordinates.
+    method : {"linear", "nearest"}, optional
+        Scattered-data interpolation method. Linear interpolation returns
+        ``fill_value`` outside the source convex hull, whereas nearest-neighbor
+        interpolation assigns the closest source value there.
+    fill_value : float, optional
+        Value used outside the convex hull by linear interpolation.
+
+    Returns
+    -------
+    numpy.ndarray or xarray.DataArray
+        Source data sampled at the SWOT coordinates.
+
+    Notes
+    -----
+    Longitude is wrapped around the circular mean of the target swath so that
+    source and target use a consistent convention near the antimeridian.
+    Interpolation in longitude/latitude treats degrees as Cartesian distances;
+    this is generally adequate for a small regional domain. For a large,
+    high-latitude, or dateline-spanning domain, project both source and target
+    coordinates to a suitable local CRS (for example the ENU transforms in
+    this module) before interpolating.
+
+    Delaunay triangulation can be expensive for a large source grid. Subset the
+    source to the swath bounding box plus a small buffer first. When applying
+    many fields on fixed coordinates, construct and reuse a triangulation or
+    interpolator rather than calling this convenience function repeatedly.
+    """
+    method = method.lower()
+    if method not in {"linear", "nearest"}:
+        raise ValueError("method must be either 'linear' or 'nearest'.")
+
+    source_values = np.asarray(source_data)
+    source_latitude_values = np.asarray(source_latitude, dtype=float)
+    source_longitude_values = np.asarray(source_longitude, dtype=float)
+    target_latitude = np.asarray(swot_latitude, dtype=float)
+    target_longitude = np.asarray(swot_longitude, dtype=float)
+
+    if not (
+        source_values.shape
+        == source_latitude_values.shape
+        == source_longitude_values.shape
+    ):
+        raise ValueError(
+            "source_data, source_latitude, and source_longitude must have "
+            "the same shape."
+        )
+    if target_latitude.shape != target_longitude.shape:
+        raise ValueError("SWOT latitude and longitude must have the same shape.")
+
+    longitude_center = _longitude_center(target_longitude)
+    source_longitude_values = _wrap_longitude(
+        source_longitude_values, longitude_center
+    )
+    target_longitude = _wrap_longitude(target_longitude, longitude_center)
+
+    source_valid = (
+        np.isfinite(source_values)
+        & np.isfinite(source_latitude_values)
+        & np.isfinite(source_longitude_values)
+    )
+    if not np.any(source_valid):
+        raise ValueError("Source data contain no finite coordinate/value triplets.")
+
+    points = np.column_stack(
+        (
+            source_longitude_values[source_valid],
+            source_latitude_values[source_valid],
+        )
+    )
+    if method == "linear":
+        interpolator = LinearNDInterpolator(
+            points, source_values[source_valid], fill_value=fill_value
+        )
+    else:
+        interpolator = NearestNDInterpolator(points, source_values[source_valid])
+
+    result = np.full(target_latitude.shape, fill_value, dtype=float)
+    target_valid = np.isfinite(target_latitude) & np.isfinite(target_longitude)
+    result[target_valid] = interpolator(
+        target_longitude[target_valid], target_latitude[target_valid]
+    )
+    return _format_swot_output(
+        result, swot_latitude, swot_longitude, source_data
+    )
+
+
+def interpolate_regular_grid_to_swot(source_data, source_latitude,
+                                     source_longitude, swot_latitude,
+                                     swot_longitude, method="linear",
+                                     fill_value=np.nan):
+    """Interpolate a field on 1-D latitude/longitude axes to a SWOT swath.
+
+    Parameters
+    ----------
+    source_data : array-like
+        Two-dimensional values ordered as ``(latitude, longitude)``.
+    source_latitude, source_longitude : one-dimensional array-like
+        Rectilinear source-grid axes. Ascending and descending axes are both
+        accepted and sorted internally.
+    swot_latitude, swot_longitude : array-like or xarray.DataArray
+        Two-dimensional target SWOT coordinates. If these are DataArrays, the
+        result preserves their dimensions and coordinates.
+    method : {"linear", "nearest"}, optional
+        Regular-grid interpolation method.
+    fill_value : float or None, optional
+        Value assigned outside the source grid. Pass ``None`` to extrapolate.
+
+    Returns
+    -------
+    numpy.ndarray or xarray.DataArray
+        Source data sampled at the SWOT coordinates.
+
+    Notes
+    -----
+    This path avoids the Delaunay-triangulation cost of treating a rectilinear
+    grid as unstructured data. Longitude is wrapped around the circular mean of
+    the target swath and then sorted with the source data. Cyclic source axes
+    that include the same longitude twice (for example both -180 and 180) must
+    have one duplicate endpoint removed before calling this function.
+
+    As with ``interpolate_to_swot``, interpolation in degrees is intended for
+    regional use. Use a projected coordinate system when planar distances in
+    latitude/longitude would be a poor approximation.
+    """
+    method = method.lower()
+    if method not in {"linear", "nearest"}:
+        raise ValueError("method must be either 'linear' or 'nearest'.")
+
+    source_values = np.asarray(source_data)
+    latitude_axis = np.asarray(source_latitude, dtype=float)
+    longitude_axis = np.asarray(source_longitude, dtype=float)
+    target_latitude = np.asarray(swot_latitude, dtype=float)
+    target_longitude = np.asarray(swot_longitude, dtype=float)
+
+    if latitude_axis.ndim != 1 or longitude_axis.ndim != 1:
+        raise ValueError("Source latitude and longitude axes must be one-dimensional.")
+    if source_values.shape != (latitude_axis.size, longitude_axis.size):
+        raise ValueError(
+            "source_data must have shape (source_latitude.size, "
+            "source_longitude.size)."
+        )
+    if target_latitude.shape != target_longitude.shape:
+        raise ValueError("SWOT latitude and longitude must have the same shape.")
+    if not (
+        np.all(np.isfinite(latitude_axis))
+        and np.all(np.isfinite(longitude_axis))
+    ):
+        raise ValueError("Source grid axes must contain only finite values.")
+
+    longitude_center = _longitude_center(target_longitude)
+    longitude_axis = _wrap_longitude(longitude_axis, longitude_center)
+    target_longitude = _wrap_longitude(target_longitude, longitude_center)
+
+    latitude_order = np.argsort(latitude_axis)
+    longitude_order = np.argsort(longitude_axis)
+    latitude_axis = latitude_axis[latitude_order]
+    longitude_axis = longitude_axis[longitude_order]
+    source_values = source_values[np.ix_(latitude_order, longitude_order)]
+
+    if np.any(np.diff(latitude_axis) <= 0) or np.any(np.diff(longitude_axis) <= 0):
+        raise ValueError(
+            "Source grid axes must contain unique coordinate values after "
+            "longitude wrapping."
+        )
+
+    interpolator = RegularGridInterpolator(
+        (latitude_axis, longitude_axis),
+        source_values,
+        method=method,
+        bounds_error=False,
+        fill_value=fill_value,
+    )
+    result = np.full(target_latitude.shape, fill_value, dtype=float)
+    target_valid = np.isfinite(target_latitude) & np.isfinite(target_longitude)
+    query_points = np.column_stack(
+        (target_latitude[target_valid], target_longitude[target_valid])
+    )
+    result[target_valid] = interpolator(query_points)
+    return _format_swot_output(
+        result, swot_latitude, swot_longitude, source_data
+    )
 
 
 # %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
