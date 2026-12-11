@@ -539,15 +539,16 @@ def grid_everything(swath_data, lat0, lon0, n=256, L_x=256e3, L_y=256e3, trim_ed
                 # choose since we want all of the data we can get... Leaving as "min" for now to
                 # flag pixels that are contaminated.
                 gridded_data = grid_field_enu(x, y, data_array.values.flatten(), n, L_x, L_y,"min")
-            gridded_data = grid_field_enu(x, y, data_array.values.flatten(), n, L_x, L_y)
-            gridded_vars[var_name] = (["x", "y"], gridded_data)
+            else:
+                gridded_data = grid_field_enu(x, y, data_array.values.flatten(), n, L_x, L_y)
+            gridded_vars[var_name] = (["y", "x"], gridded_data)
             # May want to revisit the xyz-latlon gridding..
         # Return a gridded xarray.Dataset
         return xr.Dataset(
             data_vars=gridded_vars,
             coords=dict(
-                latitude=(["x", "y"], lat_c),
-                longitude=(["x", "y"], lon_c),
+                latitude=(["y", "x"], lat_c),
+                longitude=(["y", "x"], lon_c),
                 x=(["x"], x_c),
                 y=(["y"], y_c),
                 time=time,
@@ -563,10 +564,10 @@ def grid_everything(swath_data, lat0, lon0, n=256, L_x=256e3, L_y=256e3, trim_ed
         # Return a gridded xarray.DataArray
         return xr.DataArray(
             data=gridded_data,
-            dims=["x", "y"],
+            dims=["y", "x"],
             coords=dict(
-                latitude=(["x", "y"], lat_c),
-                longitude=(["x", "y"], lon_c),
+                latitude=(["y", "x"], lat_c),
+                longitude=(["y", "x"], lon_c),
                 x=(["x"], x_c),
                 y=(["y"], y_c),
                 time=time,
